@@ -162,7 +162,7 @@ script:
 wiegand:
   - id: wg26
     d0: 16
-    d1: 5
+    d1: 17
 
     # RFID TAG (STRING)
     on_tag:
