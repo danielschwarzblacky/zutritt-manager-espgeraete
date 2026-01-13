@@ -1,0 +1,274 @@
+esphome:
+  name: keypad-einfahrt
+  friendly_name: "Keypad-Einfahrt"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+  # =====================================================
+  # HA -> ESP Feedback als Services (EMPFOHLEN)
+  # In HA einfach service: esphome.wiegand_test_access_granted / denied
+  # =====================================================
+  services:
+    - service: access_granted
+      then:
+        - logger.log: "HA -> access_granted"
+        - script.execute: feedback_ok
+
+    - service: access_denied
+      then:
+        - logger.log: "HA -> access_denied"
+        - script.execute: feedback_fail
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # DHCP verwenden -> manual_ip entfernt
+
+  ap:
+    ssid: "Zutritt-Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+
+# =====================================================
+# OUTPUTS (über Optokoppler / B17 Modul)
+# Typisch: Keypad erwartet "gegen GND ziehen" => open_drain
+# Typisch: Logik ist invertiert => inverted: true
+# =====================================================
+output:
+  - platform: gpio
+    id: wg_led_green
+    pin:
+      number: 19
+      mode:
+        output: true
+        open_drain: true
+    inverted: true
+
+  - platform: gpio
+    id: wg_beep
+    pin:
+      number: 18
+      mode:
+        output: true
+        open_drain: true
+    inverted: true
+
+  - platform: gpio
+    id: glocke_out
+    pin:
+      number: 27
+      mode:
+        output: true
+        open_drain: true
+    inverted: false
+
+# =====================================================
+# BUTTONS (Test + Glocke)
+# -> Damit kannst du im HA sofort prüfen, ob LED/BEEP funktionieren
+# =====================================================
+button:
+  - platform: template
+    name: "Glocke"
+    id: glocke
+    icon: "mdi:bell-ring"
+    on_press:
+      - output.turn_on: glocke_out
+      - delay: 1s
+      - output.turn_off: glocke_out
+
+  - platform: template
+    name: "TEST OK (lokal)"
+    icon: "mdi:check-bold"
+    on_press:
+      - script.execute: feedback_ok
+
+  - platform: template
+    name: "TEST FAIL (lokal)"
+    icon: "mdi:close-thick"
+    on_press:
+      - script.execute: feedback_fail
+
+# =====================================================
+# PIN BUFFER
+# =====================================================
+globals:
+  - id: pin_buf
+    type: std::string
+    initial_value: '""'
+
+# =====================================================
+# SCRIPTS
+# =====================================================
+script:
+  # PIN-Eingabe-Timeout: nach 8s ohne Eingabe Buffer löschen
+  - id: pin_timeout
+    mode: restart
+    then:
+      - delay: 8s
+      - lambda: |-
+          ESP_LOGW("wiegand", "PIN timeout -> clear (%s)", id(pin_buf).c_str());
+          id(pin_buf).clear();
+
+  # Zutritt OK -> grün + kurzer beep
+  - id: feedback_ok
+    mode: restart
+    then:
+      - logger.log: "feedback_ok()"
+      - output.turn_on: wg_led_green
+      - output.turn_on: wg_beep
+      - delay: 150ms
+      - output.turn_off: wg_beep
+      - delay: 400ms
+      - output.turn_off: wg_led_green
+
+  # Zutritt FAIL -> 2x kurz beep
+  - id: feedback_fail
+    mode: restart
+    then:
+      - logger.log: "feedback_fail()"
+      - repeat:
+          count: 2
+          then:
+            - output.turn_on: wg_beep
+            - delay: 200ms
+            - output.turn_off: wg_beep
+            - delay: 200ms
+
+# =====================================================
+# WIEGAND WG26
+# Clear = 10
+# Enter = 11
+# Ziffern = 0-9
+# =====================================================
+wiegand:
+  - id: wg26
+    d0: 16
+    d1: 5
+
+    # RFID TAG (STRING)
+    on_tag:
+      then:
+        - lambda: |-
+            ESP_LOGI("wiegand", "TAG received: %s", x.c_str());
+
+        - homeassistant.event:
+            event: "esphome.zutritt_input"
+            data:
+              source: "halle_1"
+              type: "rfid"
+              value: !lambda 'return x;'
+
+    # Keypad – einzelne Tasten
+    on_key:
+      then:
+        - lambda: |-
+            const uint8_t k = x;
+            ESP_LOGD("wiegand", "KEY raw: %u", k);
+
+            // Ziffern sammeln
+            if (k <= 9) {
+              id(pin_buf).push_back(char('0' + k));
+              ESP_LOGI("wiegand", "PIN buf: %s", id(pin_buf).c_str());
+              return;
+            }
+
+            // CLEAR = 10
+            if (k == 10) {
+              ESP_LOGW("wiegand", "PIN clear");
+              id(pin_buf).clear();
+              return;
+            }
+
+        # Timeout neu starten bei Ziffer
+        - if:
+            condition:
+              lambda: 'return x <= 9;'
+            then:
+              - script.execute: pin_timeout
+
+        # ENTER = 11 -> PIN senden
+        - if:
+            condition:
+              lambda: 'return x == 11;'
+            then:
+              - if:
+                  condition:
+                    lambda: 'return !id(pin_buf).empty();'
+                  then:
+                    - lambda: |-
+                        ESP_LOGI("wiegand", "PIN submit: %s", id(pin_buf).c_str());
+
+                    - homeassistant.event:
+                        event: "esphome.zutritt_input"
+                        data:
+                          source: "halle_1"
+                          type: "pin"
+                          value: !lambda 'return id(pin_buf);'
+
+              - lambda: |-
+                  id(pin_buf).clear();
+
+# =====================================================
+# POTENTIALFREIER KLINGELTASTER (GPIO32)
+# =====================================================
+binary_sensor:
+  - platform: gpio
+    id: hall_taster
+    name: "Halle Taster"
+    pin:
+      number: 32
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      then:
+        - lambda: |-
+            ESP_LOGI("taster", "Halle Taster pressed");
+
+        - homeassistant.event:
+            event: "esphome.halle_taster"
+            data:
+              source: "halle_1"
+
+  # =====================================================
+  # OPTIONAL: HA-Feedback über input_boolean (nur wenn du es unbedingt willst)
+  # WICHTIG: HA muss das Boolean nach kurzer Zeit wieder AUS schalten,
+  # sonst feuert on_press nur 1x.
+  # =====================================================
+  - platform: homeassistant
+    id: ha_ok
+    entity_id: input_boolean.halle_keypad_granted
+    on_press:
+      then:
+        - logger.log: "HA boolean -> granted"
+        - script.execute: feedback_ok
+
+  - platform: homeassistant
+    id: ha_fail
+    entity_id: input_boolean.halle_keypad_denied
+    on_press:
+      then:
+        - logger.log: "HA boolean -> denied"
+        - script.execute: feedback_fail
